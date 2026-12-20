@@ -1,6 +1,6 @@
 [package]
 name = "otel-bootstrap"
-version = "2.21.1"
+version = "2.21.2"
 edition = "2024"
 authors = ["Gregoire Salingue"]
 description = "One-call OpenTelemetry bootstrap — traces + metrics with OTLP export"
@@ -153,10 +153,21 @@ required-features = ["testing"]
 name = "spanned"
 required-features = ["testing"]
 
+# Runs a real service process against the collector on :4317.
+[[test]]
+name = "nonblocking_stdout_log"
+required-features = ["integration-tests"]
+
 [dev-dependencies]
+# Parses the .feature files; the test binary binds and runs the steps itself.
+gherkin = "0.16"
+regex = "1"
 tokio = { version = "1", features = ["full"] }
+# In-memory metric export, so unit tests can read back the counters they
+# register without the opt-in `testing` feature.
+opentelemetry_sdk = { version = "0.32", features = ["testing"] }
 serde_json = "1"
-serde_yaml = "0.9"
+serde_norway = "0.9"
 opentelemetry = { version = "0.32", features = ["trace"] }
 tracing = "0.1"
 uuid = { version = "1", features = ["v4"] }

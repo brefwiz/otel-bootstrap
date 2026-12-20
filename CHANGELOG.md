@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.21.2] — 2026-12-22
+
+### Fixed
+
+- **A slow stdout reader no longer stalls the threads that log.** Log lines are
+  now written by a dedicated thread over a bounded queue. Under a stalled
+  reader, lines are dropped rather than waited for, with room reserved for
+  WARN/ERROR and audit targets. Drops are counted in `log.stdout.dropped` and
+  reported by a warning. `shutdown` and drop flush the queue within the shutdown
+  timeout; call `shutdown` before `std::process::exit`, or queued lines are lost.
+
+### Security
+
+- The lockfile moves `serde_json`, `tokio` and `url` past their advisories, and
+  the unmaintained `serde_yaml` test dependency is replaced by `serde_norway`.
+
 ## [2.21.1] — 2026-10-04
 
 ### Fixed

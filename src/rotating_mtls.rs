@@ -374,8 +374,7 @@ mod tests {
         let err = connector
             .call(uri(port))
             .await
-            .err()
-            .expect("an unready source must fail the attempt");
+            .expect_err("an unready source must fail the attempt");
         assert!(err.to_string().contains("not available yet"), "{err}");
         assert!(seen.lock().unwrap().is_empty());
 
@@ -520,8 +519,7 @@ mod tests {
         let err = pinned(&pki, Some(COLLECTOR_ID))
             .call(uri(port))
             .await
-            .err()
-            .expect("identity mismatch must be refused");
+            .expect_err("identity mismatch must be refused");
         assert!(err.to_string().contains("identity mismatch"), "{err}");
         assert!(err.to_string().contains("impostor"), "{err}");
     }
@@ -533,8 +531,7 @@ mod tests {
         let err = pinned(&pki, Some(COLLECTOR_ID))
             .call(uri(port))
             .await
-            .err()
-            .expect("a certificate without the identity must be refused");
+            .expect_err("a certificate without the identity must be refused");
         assert!(err.to_string().contains("identity mismatch"), "{err}");
     }
 

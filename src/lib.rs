@@ -50,6 +50,7 @@ pub use rotating_mtls::{CertSource, StaticCertSource};
 pub mod log_bridge;
 pub mod span_enrichment;
 pub mod spanned;
+mod stdout_log;
 
 pub use instrumented_port::{Instrumented, InstrumentedArc};
 pub use log_bridge::{
@@ -186,8 +187,22 @@ const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Keep alive for the duration of the process. Call [`shutdown`](TelemetryHandles::shutdown)
 /// before exiting to flush pending spans, metrics, and logs.
 ///
-/// When dropped, shutdown is attempted with a bounded timeout (default: 5 s).
-/// If the timeout expires a warning is logged but the process continues normally.
+/// Stdout log lines are written by a dedicated thread so a slow log reader
+/// never blocks the threads that log; shutdown and drop wait (bounded) for
+/// the lines queued so far, and report on stderr how many were left
+/// unwritten if the reader is still stalled at the deadline.
+/// `std::process::exit` runs no destructors, so call
+/// [`shutdown`](TelemetryHandles::shutdown) before it or the last lines may be
+/// lost.
+///
+/// When dropped, shutdown is attempted with a bounded timeout (default: 5 s),
+/// then queued stdout lines are flushed within the same bound. If either
+/// expires a warning is written to stderr but the process continues normally.
+/// Providers already shut down by [`shutdown`](TelemetryHandles::shutdown) are
+/// not shut down again. A stdout flush that timed out in `shutdown` is not
+/// repeated on drop unless a line has been queued since: the same stall has
+/// already been reported, but lines logged after it, up to the moment drop
+/// decides whether to flush, are waited for and reported like any others.
 ///
 /// # Example
 /// ```no_run
@@ -206,11 +221,30 @@ pub struct TelemetryHandles {
     pub meter_provider: Option<SdkMeterProvider>,
     pub logger_provider: Option<SdkLoggerProvider>,
     shutdown_timeout: Duration,
+    /// Lines queued on stdout when a flush last timed out and was reported on
+    /// stderr, or [`NO_STALL`]. [`Drop`] skips its flush only while nothing
+    /// has been queued since, so it does not wait and report the same stall
+    /// again but still flushes lines logged after it.
+    stdout_stall_mark: std::sync::atomic::AtomicU64,
+    /// Whether [`shutdown`](Self::shutdown) has shut the providers down, so
+    /// [`Drop`] neither repeats it (the SDK warns when a provider is shut down
+    /// twice) nor waits for it.
+    providers_down: std::sync::atomic::AtomicBool,
     /// Whether this init connected the global boot timeline, and so owns
     /// ending its root span before the tracer provider shuts down.
     boot_owner: bool,
     #[cfg(feature = "profiling")]
     pub profiling_handle: Option<profiling::ProfilingHandle>,
+}
+
+/// [`TelemetryHandles::stdout_stall_mark`] when no stdout flush has timed out.
+const NO_STALL: u64 = u64::MAX;
+
+/// Whether lines queued up to `admitted` are all ones a stall noted at `mark`
+/// already covers: a flush that timed out was reported, and nothing has been
+/// queued since.
+fn same_stall(mark: u64, admitted: u64) -> bool {
+    mark != NO_STALL && admitted <= mark
 }
 
 impl TelemetryHandles {
@@ -259,6 +293,16 @@ impl TelemetryHandles {
         {
             tracing::warn!("logger provider shutdown error: {e}");
         }
+        self.providers_down
+            .store(true, std::sync::atomic::Ordering::Release);
+        // Best-effort like the providers: a stalled reader is reported on
+        // stderr by the flush itself, not turned into an error. The mark is
+        // the one that report covers, so a line logged while it was written
+        // is still waited for by drop.
+        let mark =
+            crate::stdout_log::flush(self.shutdown_timeout).map_or_else(|m| m, |()| NO_STALL);
+        self.stdout_stall_mark
+            .store(mark, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
@@ -273,6 +317,29 @@ impl TelemetryHandles {
 impl Drop for TelemetryHandles {
     fn drop(&mut self) {
         self.close_boot();
+        if !self
+            .providers_down
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.shut_down_providers_bounded();
+        }
+        // On this thread, after the providers, so their shutdown warnings are
+        // in the queue it waits for. Reports on stderr when it times out. Not
+        // repeated for a stall a `shutdown()` flush already reported, unless
+        // lines were queued since.
+        let mark = self
+            .stdout_stall_mark
+            .load(std::sync::atomic::Ordering::Acquire);
+        if !same_stall(mark, crate::stdout_log::admitted()) {
+            let _ = crate::stdout_log::flush(self.shutdown_timeout);
+        }
+    }
+}
+
+impl TelemetryHandles {
+    /// Shut the providers down on a helper thread and wait at most the
+    /// shutdown timeout for it.
+    fn shut_down_providers_bounded(&self) {
         let tracer_provider = self.tracer_provider.clone();
         let meter_provider = self.meter_provider.clone();
         let logger_provider = self.logger_provider.clone();
@@ -297,9 +364,13 @@ impl Drop for TelemetryHandles {
         });
 
         if rx.recv_timeout(timeout).is_err() {
-            tracing::warn!(
-                "telemetry shutdown did not complete within {timeout:?}; \
-                 some spans/metrics may not have been exported"
+            // Straight to stderr: a tracing event would be queued for stdout
+            // behind the very lines that may not get out before exit.
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "otel-bootstrap: telemetry shutdown did not complete within {timeout:?}; \
+                 some spans/metrics/logs may not have been exported"
             );
         }
     }
@@ -738,9 +809,20 @@ impl TelemetryBuilder {
     /// Set the maximum time to wait for provider shutdown when the
     /// [`TelemetryHandles`] is dropped (default: 5 s).
     ///
-    /// If the timeout expires a warning is logged and the drop completes
+    /// If the timeout expires a warning is written to stderr and the drop completes
     /// without panicking. The background shutdown thread is abandoned and
     /// the providers may not have flushed all pending data.
+    ///
+    /// The same bound applies to waiting for queued stdout lines to be
+    /// written, in [`shutdown`](TelemetryHandles::shutdown) and again in drop.
+    /// Drop does not shut down providers that `shutdown` already shut down,
+    /// so after `shutdown` the only wait left in drop is its stdout flush. A
+    /// stdout flush that timed out in `shutdown` is not repeated in drop
+    /// while no line has been queued since. The waits of `shutdown` followed
+    /// by drop therefore total at most twice this timeout (`shutdown`'s
+    /// stdout flush plus drop's), in addition to the time the providers take
+    /// inside `shutdown` itself. Without a prior `shutdown`, drop waits at
+    /// most this timeout for the providers and again for the stdout flush.
     pub fn with_shutdown_timeout(mut self, timeout: Duration) -> Self {
         self.shutdown_timeout = timeout;
         self
@@ -990,6 +1072,7 @@ impl TelemetryBuilder {
             if self.runtime_metrics {
                 crate::runtime_metrics::install();
             }
+            crate::stdout_log::install_metrics(&opentelemetry::global::meter("otel-bootstrap.log"));
 
             Some(mp)
         } else {
@@ -1093,9 +1176,17 @@ impl TelemetryBuilder {
             }};
         }
 
+        // Never the default writer: it writes stdout on the logging thread
+        // with the stdout lock held, so a reader that stops draining the pipe
+        // stalls every thread that logs. See `stdout_log`.
+        let stdout = crate::stdout_log::stdout()?;
         match self.log_format {
-            LogFormat::Pretty => install_subscriber!(tracing_subscriber::fmt::layer()),
-            LogFormat::Json => install_subscriber!(tracing_subscriber::fmt::layer().json()),
+            LogFormat::Pretty => {
+                install_subscriber!(tracing_subscriber::fmt::layer().with_writer(stdout));
+            }
+            LogFormat::Json => {
+                install_subscriber!(tracing_subscriber::fmt::layer().json().with_writer(stdout));
+            }
         }
 
         // After the subscriber, so the boot phases' log events reach it.
@@ -1108,6 +1199,8 @@ impl TelemetryBuilder {
             meter_provider,
             logger_provider,
             shutdown_timeout: self.shutdown_timeout,
+            stdout_stall_mark: std::sync::atomic::AtomicU64::new(NO_STALL),
+            providers_down: std::sync::atomic::AtomicBool::new(false),
             boot_owner,
             #[cfg(feature = "profiling")]
             profiling_handle,
@@ -1510,6 +1603,16 @@ pub fn grpc_server_layer() -> grpc_middleware::GrpcServerTraceLayer {
 mod tests {
     use super::*;
 
+    #[test]
+    fn same_stall_only_while_nothing_was_queued_since() {
+        assert!(!same_stall(NO_STALL, 0), "no stall was noted");
+        assert!(!same_stall(NO_STALL, u64::MAX), "no stall was noted");
+        assert!(same_stall(10, 10), "nothing queued since the stall");
+        assert!(!same_stall(10, 11), "a line was queued since the stall");
+        assert!(same_stall(0, 0), "a stall noted before any line was queued");
+        assert!(!same_stall(0, 1));
+    }
+
     /// The opt-out flag and the branch it controls.
     #[test]
     fn runtime_metrics_can_be_disabled() {
@@ -1538,16 +1641,123 @@ mod tests {
             meter_provider: Some(SdkMeterProvider::builder().build()),
             logger_provider: Some(SdkLoggerProvider::builder().build()),
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
+            stdout_stall_mark: std::sync::atomic::AtomicU64::new(NO_STALL),
+            providers_down: std::sync::atomic::AtomicBool::new(false),
             boot_owner: false,
             #[cfg(feature = "profiling")]
             profiling_handle: None,
         };
 
+        assert!(
+            !handles
+                .providers_down
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
         handles.shutdown().expect("first shutdown succeeds");
+        assert!(
+            handles
+                .providers_down
+                .load(std::sync::atomic::Ordering::Acquire),
+            "drop must know the providers are already shut down"
+        );
         handles
             .shutdown()
             .expect("second shutdown absorbs the already-shut-down errors");
     }
+    fn bare_handles() -> TelemetryHandles {
+        TelemetryHandles {
+            tracer_provider: SdkTracerProvider::builder().build(),
+            meter_provider: Some(SdkMeterProvider::builder().build()),
+            logger_provider: Some(SdkLoggerProvider::builder().build()),
+            shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
+            stdout_stall_mark: std::sync::atomic::AtomicU64::new(NO_STALL),
+            providers_down: std::sync::atomic::AtomicBool::new(false),
+            boot_owner: false,
+            #[cfg(feature = "profiling")]
+            profiling_handle: None,
+        }
+    }
+
+    const DROP_CHILD_ENV: &str = "OTEL_BOOTSTRAP_DROP_AFTER_SHUTDOWN_CHILD";
+    const PHASE_MARK: &str = "DROP-PHASE-BEGIN";
+    const SHUTDOWN_WARNING: &str = "provider shutdown error";
+
+    /// Child body: a second `shutdown()` proves the capture sees provider
+    /// shutdown warnings; the marker then separates that from what `Drop`
+    /// emits for handles already shut down.
+    fn drop_after_shutdown_child() {
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .init();
+        let handles = bare_handles();
+        handles.shutdown().expect("first shutdown");
+        handles.shutdown().expect("second shutdown absorbs errors");
+        eprintln!("{PHASE_MARK}");
+        drop(handles);
+        eprintln!("DROP-PHASE-END");
+    }
+
+    /// `Drop` after `shutdown()` must not shut the providers down again. The
+    /// SDK reports a second shutdown as an error, which `Drop` logs as a
+    /// warning; the subscriber is process-global, so this runs in a child.
+    #[test]
+    fn drop_after_shutdown_does_not_shut_providers_down_again() {
+        if std::env::var(DROP_CHILD_ENV).is_ok() {
+            drop_after_shutdown_child();
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "tests::drop_after_shutdown_does_not_shut_providers_down_again",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(DROP_CHILD_ENV, "1")
+            .output()
+            .expect("spawn child");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "child failed: {stderr}");
+        let (before, after) = stderr
+            .split_once(PHASE_MARK)
+            .unwrap_or_else(|| panic!("child never reached the drop phase: {stderr}"));
+        assert!(
+            before.contains(SHUTDOWN_WARNING),
+            "capture must see provider shutdown warnings: {stderr}"
+        );
+        assert!(
+            after.contains("DROP-PHASE-END"),
+            "child must finish dropping: {stderr}"
+        );
+        assert!(
+            !after.contains(SHUTDOWN_WARNING),
+            "Drop shut the providers down a second time: {after}"
+        );
+    }
+
+    /// Without a prior `shutdown()`, `Drop` is what shuts the providers down.
+    #[test]
+    fn drop_without_shutdown_shuts_providers_down() {
+        let handles = bare_handles();
+        let tracer = handles.tracer_provider.clone();
+        let meter = handles.meter_provider.clone().unwrap();
+        let logger = handles.logger_provider.clone().unwrap();
+        drop(handles);
+        assert!(
+            tracer.shutdown().is_err(),
+            "tracer provider was already shut down by Drop"
+        );
+        assert!(
+            meter.shutdown().is_err(),
+            "meter provider was already shut down by Drop"
+        );
+        assert!(
+            logger.shutdown().is_err(),
+            "logger provider was already shut down by Drop"
+        );
+    }
+
     use opentelemetry::trace::{Span as _, Tracer as _};
     use std::sync::Mutex;
 

@@ -108,17 +108,11 @@ ci-check: ci-format ci-lint ## CI: format + lint (stage 1)
 	@echo "$(GREEN)✅ All code quality checks passed$(RESET)"
 
 ci-test: ## CI: run unit tests with nextest
-	# Mirrors what CI actually runs: the shared rust.yml workflow tests with
-	# --all-features and skips only the e2e binary (which needs a live
-	# collector on :4317 and has its own job). This target previously used a
-	# hand-listed feature subset and ran 98 of the 119 tests CI runs, which hid
-	# two separate failures: `tests/builder.rs` was never compiled locally, and
-	# neither was the jemalloc backend, so the whole profiling module passed
-	# here and panicked in CI. Keep this in step with the workflow — a local
-	# gate that covers less than CI is worse than no local gate, because it is
-	# believed.
+	# Mirrors the shared rust.yml workflow: tests with --all-features and skips
+	# only the binaries that need a live collector on :4317, which have their
+	# own job. Keep in step with the workflow.
 	RUSTFLAGS="-D warnings" $(CARGO) nextest run --workspace \
-		--all-features -E 'not binary(e2e)'
+		--all-features -E 'not binary(e2e) and not binary(nonblocking_stdout_log)'
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Heap profiling on the target that actually ships
@@ -291,7 +285,7 @@ ci-coverage: ## CI: coverage gate
 ci-e2e: ## CI: e2e tests (requires OTel Collector on :4317)
 	RUSTFLAGS="-D warnings" $(CARGO) nextest run \
 		--features integration-tests \
-		--test e2e
+		--test e2e --test nonblocking_stdout_log
 
 ci-audit: ## CI: security audit
 	$(CARGO) audit --deny warnings --deny unsound --deny unmaintained --deny yanked $(if $(DB_PATH),--db $(DB_PATH) --no-fetch,)
@@ -318,7 +312,7 @@ e2e-logs: ## Tail OTel Collector logs
 	docker compose logs -f
 
 e2e-run: e2e-up ## Full e2e: start collector + run integration tests
-	$(CARGO) test --features integration-tests --test e2e
+	$(CARGO) test --features integration-tests --test e2e --test nonblocking_stdout_log
 	@echo "$(GREEN)✅ E2E tests passed$(RESET)"
 
 # =============================================================================
