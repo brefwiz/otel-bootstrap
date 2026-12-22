@@ -306,6 +306,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn call_joins_the_trace_of_a_valid_parent() {
+        let _guard = GLOBAL_TRACER_LOCK.lock().await;
+        let (provider, spans) = install_capturing_tracer();
+        opentelemetry::global::set_tracer_provider(provider.clone());
+
+        let parent = Context::current_with_span(global::tracer("test").start("request"));
+        let parent_span = parent.span().span_context().clone();
+        let wrapped = Instrumented::new(Adapter, "KmsProvider", None);
+        assert_eq!(wrapped.inner().wrap().await, Ok("wrapped"));
+        wrapped
+            .call("wrap", |inner| inner.wrap())
+            .with_context(parent)
+            .await
+            .unwrap();
+        provider.force_flush().unwrap();
+
+        let captured = spans.lock().unwrap();
+        let span = captured
+            .iter()
+            .find(|s| s.name == "KmsProvider.wrap")
+            .expect("the port span is exported");
+        assert_eq!(span.span_context.trace_id(), parent_span.trace_id());
+        assert_eq!(span.parent_span_id, parent_span.span_id());
+    }
+
+    #[tokio::test]
     async fn instrumented_arc_alias_wraps_shared_port_handle() {
         let _guard = GLOBAL_TRACER_LOCK.lock().await;
         let shared: Arc<Adapter> = Arc::new(Adapter);

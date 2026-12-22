@@ -71,6 +71,8 @@ impl crate::Telemetry {
             meter_provider: Some(meter_provider),
             logger_provider: None,
             shutdown_timeout: crate::DEFAULT_SHUTDOWN_TIMEOUT,
+            stdout_stall_mark: std::sync::atomic::AtomicU64::new(crate::NO_STALL),
+            providers_down: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "profiling")]
             profiling_handle: None,
         }

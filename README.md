@@ -19,6 +19,7 @@ The standard `opentelemetry` + `opentelemetry-otlp` + `tracing-subscriber` wirin
 - **Optional axum middleware** — `OtelTraceLayer` for inbound HTTP trace propagation.
 - **Generic `enduser.*` span enrichment** — implement `EnrichSpan` on your context type and plug it into `SpanEnricherLayer<T>` with no brefwiz dependencies required.
 - **Graceful shutdown** — drop `TelemetryHandles` to flush and shut down both providers.
+- **Non-blocking stdout** — a dedicated thread writes log lines; if the reader stalls, lines are dropped (counted in `log.stdout.dropped`) instead of blocking the caller. Call `shutdown()` before `std::process::exit`.
 
 ## Quick start
 

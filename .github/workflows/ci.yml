@@ -18,7 +18,8 @@ jobs:
       run-coverage: false   # coverage handled in e2e job
       run-no-std: false
       run-no-default-features: false   # crate requires at least one of: grpc, http
-      extra-test-flags: "-E 'not binary(e2e)'"  # re-enable via run-collector once shared workflow merges
+      # These binaries need the collector of the e2e job, which runs them.
+      extra-test-flags: "-E 'not binary(e2e) and not binary(nonblocking_stdout_log)'"
 
   # Heap profiling on the target consuming services actually ship.
   #

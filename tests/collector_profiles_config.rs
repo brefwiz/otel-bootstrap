@@ -1,11 +1,11 @@
-use serde_yaml::Value;
+use serde_norway::Value;
 
 #[test]
 fn test_profiles_pipeline_in_collector_config() {
     // Read and parse the collector config
     let config_yaml = include_str!("../collector-config.yaml");
     let config: Value =
-        serde_yaml::from_str(config_yaml).expect("collector-config.yaml must be valid YAML");
+        serde_norway::from_str(config_yaml).expect("collector-config.yaml must be valid YAML");
 
     // Assert profiles pipeline exists
     let service = config["service"]
